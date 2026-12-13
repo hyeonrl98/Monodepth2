@@ -25,10 +25,19 @@ import datasets
 import networks
 from IPython import embed
 
+import cv2
+
+# for RAFT
+# import sys
+# sys.path.append('core')
+# from core.raft import RAFT
+# from core.utils.utils import InputPadder
+
 
 class Trainer:
     def __init__(self, options):
         self.opt = options
+        self.opt.disable_automasking = True
         self.log_path = os.path.join(self.opt.log_dir, self.opt.model_name)
 
         # checking height and width are multiples of 32
@@ -404,6 +413,48 @@ class Trainer:
 
         return reprojection_loss
 
+    def get_flow(self, image1, image2):
+        """Compute optical flow from image1 to image2 by Farneback
+        """
+        device = image1.device
+
+        # RAFT
+        # padder = InputPadder(image1.shape)
+        # image1, image2 = padder.pad(image1, image2)
+        # flow_low, flow_up = self.models["RAFT"](image1, image2, iters=10, test_mode=True)
+        # return padder.unpad(flow_up)
+
+        image1 = (image1.detach().permute(0, 2, 3, 1).cpu().numpy() * 255).astype(np.uint8)
+        image2 = (image2.detach().permute(0, 2, 3, 1).cpu().numpy() * 255).astype(np.uint8)
+
+        flows = []
+        for b in range(image1.shape[0]):
+            gray1 = cv2.cvtColor(image1[b], cv2.COLOR_RGB2GRAY)
+            gray2 = cv2.cvtColor(image2[b], cv2.COLOR_RGB2GRAY)
+
+            flow = cv2.calcOpticalFlowFarneback(gray1, gray2, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+            flows.append(flow)
+
+        flows = torch.from_numpy(np.stack(flows, 0)).permute(0, 3, 1, 2).float()
+
+        return flows.to(device)
+
+    def flow_to_mask(self, flow_uv):
+        """Make mask from flow magnitude
+        """
+        u = flow_uv[:, 0, :, :]
+        v = flow_uv[:, 1, :, :]
+
+        rad = torch.sqrt(u*u + v*v)
+        rad_normalized = torch.clip(rad / (torch.max(rad) + 1e-5), 0, 1)
+
+        rad_normalized_value = rad_normalized.flatten()
+        rad_mean = torch.mean(rad_normalized_value[torch.abs(rad_normalized_value - torch.mean(rad_normalized_value)) < 3 * torch.std(rad_normalized_value)])
+
+        mask_image = (rad_normalized < rad_mean).float()
+
+        return mask_image.unsqueeze(1)
+
     def compute_losses(self, inputs, outputs):
         """Compute the reprojection and smoothness losses for a minibatch
         """
@@ -423,11 +474,18 @@ class Trainer:
             color = inputs[("color", 0, scale)]
             target = inputs[("color", 0, source_scale)]
 
+            flow_masks = []
             for frame_id in self.opt.frame_ids[1:]:
                 pred = outputs[("color", frame_id, scale)]
                 reprojection_losses.append(self.compute_reprojection_loss(pred, target))
 
+                with torch.no_grad():
+                    residual_flow = self.get_flow(target, pred)
+                    flow_masks.append(self.flow_to_mask(residual_flow))
+
             reprojection_losses = torch.cat(reprojection_losses, 1)
+
+            flow_masks = torch.cat(flow_masks, 1)
 
             if not self.opt.disable_automasking:
                 identity_reprojection_losses = []
@@ -472,6 +530,8 @@ class Trainer:
             else:
                 combined = reprojection_loss
 
+            combined = torch.mul(combined, flow_masks)
+
             if combined.shape[1] == 1:
                 to_optimise = combined
             else:
@@ -481,7 +541,10 @@ class Trainer:
                 outputs["identity_selection/{}".format(scale)] = (
                     idxs > identity_reprojection_loss.shape[1] - 1).float()
 
-            loss += to_optimise.mean()
+            to_optimise_non_zero = to_optimise[to_optimise != 0]
+            to_optimise_mean = to_optimise_non_zero.mean()
+
+            loss += to_optimise_mean
 
             mean_disp = disp.mean(2, True).mean(3, True)
             norm_disp = disp / (mean_disp + 1e-7)
